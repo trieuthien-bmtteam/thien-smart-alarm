@@ -4,13 +4,14 @@ const SB_KEY="sb_publishable_PIyDoNHQTGuHwhmquDk0Zw_n-6d39Gq";
 const SESSION="thienAlarmCloudSession";
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 let session=null,refreshing=null,cache=null,cacheAt=0,snapshotInFlight=null;
-let fastMode62=false,cacheGen62=0,viewAt62=0;
+let fastMode62=false,cacheGen62=0,viewAt62=0,viewKnown63={},viewParts63={},lastInput63=Date.now();
+function fastPollDelay63(){return Date.now()-lastInput63<20000?1250:2800;}
 try{session=JSON.parse(sessionStorage.getItem(SESSION)||"null")}catch{}
 function saveSession(data){
  session={access_token:data.access_token,refresh_token:data.refresh_token,expires_at:Date.now()+(data.expires_in||3600)*1000,email:data.user?.email||session?.email};
  sessionStorage.setItem(SESSION,JSON.stringify(session));
 }
-function clearSession(){session=null;cache=null;cacheGen62++;snapshotInFlight=null;fastMode62=false;sessionStorage.removeItem(SESSION)}
+function clearSession(){session=null;cache=null;cacheGen62++;snapshotInFlight=null;fastMode62=false;viewKnown63={};viewParts63={};viewAt62=0;sessionStorage.removeItem(SESSION)}
 async function authCall(path,body,method="POST",access=null){
  const res=await fetch(SB_URL+"/auth/v1/"+path,{method,headers:{apikey:SB_KEY,"Content-Type":"application/json",...(access?{Authorization:"Bearer "+access}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})});
  let data={};try{data=await res.json()}catch{}
@@ -53,17 +54,31 @@ async function deviceRequest(path,method,args={},signal){
 }
 const grouped=new Set(["/me","/state","/alarms","/timer","/button","/wifi/status"]);
 async function readSnapshot62(signal){
- // Fast firmware publishes per-user snapshots. Legacy firmware still uses the old queue.
- let view=await rpc("alarm_view62",{},signal);
+ // Send section hashes, receive only sections that changed, scoped to the logged-in slot.
+ const gen=cacheGen62;let known={...viewKnown63},parts={...viewParts63};
+ let view=await rpc("alarm_view63",{p_known:{...known,_active:Date.now()-lastInput63<20000}},signal);
  fastMode62=!!view.fast;
  if(fastMode62){
-  const deadline=Date.now()+5000;
-  while(!view.data&&Date.now()<deadline){
-   await sleep(450);
-   view=await rpc("alarm_view62",{},signal);
+  const deadline=Date.now()+7000;
+  while(!view.fresh&&Date.now()<deadline){
+   await sleep(650);view=await rpc("alarm_view63",{p_known:{...known,_active:Date.now()-lastInput63<20000}},signal);
    if(!view.fast){fastMode62=false;break}
   }
-  if(view.data&&fastMode62){viewAt62=Date.parse(view.at)||0;return view.data}
+  if(view.fresh&&fastMode62){
+   Object.assign(parts,view.delta||{});
+   const keys=["/me","/state","/timer","/button","/wifi/status","/alarms/clock","/alarms/list"];
+   if(keys.some(k=>!(k in parts))){
+    view=await rpc("alarm_view63",{p_known:{_active:Date.now()-lastInput63<20000}},signal);parts={...view.delta};
+    if(!view.fresh||keys.some(k=>!(k in parts)))throw Error("Đang đồng bộ trạng thái ESP32");
+   }
+   const stamp=Date.parse(view.at)||0;
+   if(gen===cacheGen62&&stamp>=viewAt62){viewKnown63=view.hashes||{};viewParts63=parts;viewAt62=stamp}
+   const clock={...parts["/alarms/clock"]};
+   // Advance from the time the device clock was actually received, not the last unrelated update.
+   const age=Math.max(0,Math.min(30,Math.floor((Date.parse(view.serverAt)-Date.parse(view.clockAt))/1000)||0));
+   if(clock.valid)clock.epoch=Number(clock.epoch)+age;
+   return {"/me":parts["/me"],"/state":parts["/state"],"/timer":parts["/timer"],"/button":parts["/button"],"/wifi/status":parts["/wifi/status"],"/alarms":{clock,alarms:parts["/alarms/list"]}};
+  }
   if(fastMode62)throw Error("Đang đồng bộ trạng thái ESP32. Thử lại sau.");
  }
  const r=await deviceRequest("/snapshot","GET",{},signal);
@@ -128,8 +143,10 @@ async function validateSignedFirmware61(file){
  if(!file||!/\.bin$/i.test(file.name)||/merged|bootloader|partitions/i.test(file.name)||file.size<=65536||file.size>1966080+120)throw Error("Chọn đúng file firmware ứng dụng .bin đã ký");
  const bytes=new Uint8Array(await file.arrayBuffer()),tr=bytes.slice(-120);
  const marker=String.fromCharCode(...tr.slice(0,4));
+ if(bytes[0]!==0xe9||bytes[12]!==5||bytes[13]!==0)throw Error("Không phải firmware ứng dụng ESP32-C3. Không chọn bootloader hoặc merged.bin.");
+ if(marker!=="TH61")throw Error("File chưa ký: web Internet chỉ nhận CLOUD_SIGNED.bin. File OTA.bin nạp qua web LAN.");
  const size=new DataView(tr.buffer,tr.byteOffset,tr.byteLength).getUint32(4,true),signatureLength=tr[40];
- if(marker!=="TH61"||size!==bytes.length-120||size>1966080||signatureLength<8||signatureLength>79||bytes[0]!==0xe9||bytes[12]!==5||bytes[13]!==0)throw Error("File chưa ký hoặc không phải ứng dụng ESP32-C3");
+ if(size!==bytes.length-120||size>1966080||signatureLength<8||signatureLength>79)throw Error("Trailer chữ ký sai hoặc file bị cắt. Tải lại CLOUD_SIGNED.bin.");
  const image=bytes.slice(0,size),digest=new Uint8Array(await crypto.subtle.digest("SHA-256",image));
  if(bytesHex(digest)!==bytesHex(tr.slice(8,40)))throw Error("SHA-256 không khớp");
  const key=await crypto.subtle.importKey("spki",Uint8Array.from(atob(FIRMWARE_PUBLIC_SPKI),c=>c.charCodeAt(0)),{name:"ECDSA",namedCurve:"P-256"},false,["verify"]);
