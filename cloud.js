@@ -4,12 +4,13 @@ const SB_KEY="sb_publishable_PIyDoNHQTGuHwhmquDk0Zw_n-6d39Gq";
 const SESSION="thienAlarmCloudSession";
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 let session=null,refreshing=null,cache=null,cacheAt=0,snapshotInFlight=null;
+let fastMode62=false,cacheGen62=0,viewAt62=0;
 try{session=JSON.parse(sessionStorage.getItem(SESSION)||"null")}catch{}
 function saveSession(data){
  session={access_token:data.access_token,refresh_token:data.refresh_token,expires_at:Date.now()+(data.expires_in||3600)*1000,email:data.user?.email||session?.email};
  sessionStorage.setItem(SESSION,JSON.stringify(session));
 }
-function clearSession(){session=null;cache=null;sessionStorage.removeItem(SESSION)}
+function clearSession(){session=null;cache=null;cacheGen62++;snapshotInFlight=null;fastMode62=false;sessionStorage.removeItem(SESSION)}
 async function authCall(path,body,method="POST",access=null){
  const res=await fetch(SB_URL+"/auth/v1/"+path,{method,headers:{apikey:SB_KEY,"Content-Type":"application/json",...(access?{Authorization:"Bearer "+access}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})});
  let data={};try{data=await res.json()}catch{}
@@ -39,10 +40,10 @@ async function rpc(name,body,signal){
 }
 async function deviceRequest(path,method,args={},signal){
  const id=await rpc("alarm_submit",{p_path:path,p_method:method,p_args:args},signal);
- const deadline=Date.now()+27000;
+ const started=Date.now(),deadline=started+27000;
  while(Date.now()<deadline){
   if(signal?.aborted)throw new Error("Hết thời gian chờ");
-  await sleep(1000);
+  await sleep(fastMode62&&Date.now()-started<3500?250:1000);
   const result=await rpc("alarm_result",{p_id:id},signal);
   if(result.state==="done")return {status:result.status,body:result.body};
   if(result.state==="expired")throw new Error("Thiết bị chưa nhận lệnh. Lệnh đã hết hạn.");
@@ -51,12 +52,34 @@ async function deviceRequest(path,method,args={},signal){
  throw new Error("Thiết bị chưa xác nhận; không tự gửi lại lệnh.");
 }
 const grouped=new Set(["/me","/state","/alarms","/timer","/button","/wifi/status"]);
+async function readSnapshot62(signal){
+ // Fast firmware publishes per-user snapshots. Legacy firmware still uses the old queue.
+ let view=await rpc("alarm_view62",{},signal);
+ fastMode62=!!view.fast;
+ if(fastMode62){
+  const deadline=Date.now()+5000;
+  while(!view.data&&Date.now()<deadline){
+   await sleep(450);
+   view=await rpc("alarm_view62",{},signal);
+   if(!view.fast){fastMode62=false;break}
+  }
+  if(view.data&&fastMode62){viewAt62=Date.parse(view.at)||0;return view.data}
+  if(fastMode62)throw Error("Đang đồng bộ trạng thái ESP32. Thử lại sau.");
+ }
+ const r=await deviceRequest("/snapshot","GET",{},signal);
+ if(r.status!==200)throw new Error(r.body);
+ return JSON.parse(r.body);
+}
 async function getSnapshot(signal){
- if(cache&&Date.now()-cacheAt<3500)return cache;
- if(!snapshotInFlight)snapshotInFlight=deviceRequest("/snapshot","GET",{},signal).then(r=>{
-  if(r.status!==200)throw new Error(r.body);
-  cache=JSON.parse(r.body);cacheAt=Date.now();return cache;
- }).finally(()=>snapshotInFlight=null);
+ if(cache&&Date.now()-cacheAt<(fastMode62?850:3500))return cache;
+ if(!snapshotInFlight){
+  const gen=cacheGen62;
+  const task=readSnapshot62(signal).then(value=>{
+   if(gen===cacheGen62){cache=value;cacheAt=Date.now()}
+   return value;
+  }).finally(()=>{if(snapshotInFlight===task)snapshotInFlight=null});
+  snapshotInFlight=task;
+ }
  return snapshotInFlight;
 }
 async function remoteFetch(path,opts={}){
@@ -77,7 +100,7 @@ async function remoteFetch(path,opts={}){
   return new Response(JSON.stringify(data[path]),{status:200,headers:{"Content-Type":"application/json"}});
  }
  const r=await deviceRequest(path,method,args,opts.signal);
- if(method==="POST"){cache=null;cacheAt=0;}
+ if(method==="POST"){cache=null;cacheAt=0;cacheGen62++;snapshotInFlight=null;}
  return new Response(r.body,{status:r.status,headers:{"Content-Type":path==="/backup"||r.status>=400?"text/plain":"application/json"}});
 }
 
@@ -136,6 +159,6 @@ async function uploadFirmware61(file,setStatus){
  setStatus("Đang gửi lệnh xác nhận tới ESP32…");
  const r=await deviceRequest("/firmware/update","POST",{url,manifest});
  if(r.status!==202)throw Error(r.body||"Thiết bị từ chối cập nhật");
- reportCache=null;cache=null;
+ reportCache=null;cache=null;cacheGen62++;snapshotInFlight=null;
  return r;
 }
