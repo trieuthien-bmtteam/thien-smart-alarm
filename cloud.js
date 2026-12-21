@@ -80,3 +80,62 @@ async function remoteFetch(path,opts={}){
  if(method==="POST"){cache=null;cacheAt=0;}
  return new Response(r.body,{status:r.status,headers:{"Content-Type":path==="/backup"||r.status>=400?"text/plain":"application/json"}});
 }
+
+const FIRMWARE_PUBLIC_SPKI='MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAER4/Avz9aDUm+YxEiUAXwwTBNe/zUc6vKePqXhWbusA0o7HNwMTgFIZMPrVLHfH4d4n1XHCPZH9/s7FX2mqBHfg==';
+/* V6.1: signed image, private Storage and server/firmware role checking. */
+let reportCache=null,reportAt=0,reportPending=null;
+async function getReport61(){
+ if(reportCache&&Date.now()-reportAt<2000)return reportCache;
+ if(!reportPending)reportPending=rpc("alarm_report_get",{}).then(r=>{reportCache=r;reportAt=Date.now();return r}).finally(()=>reportPending=null);
+ return reportPending;
+}
+function bytesHex(bytes){return Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("")}
+function derToRaw(sig){
+ let i=0;if(sig[i++]!==0x30||sig[i++]!==sig.length-2)throw Error("Chữ ký không hợp lệ");
+ let result=new Uint8Array(64);
+ for(let part=0;part<2;part++){
+  if(sig[i++]!==2)throw Error("Chữ ký không hợp lệ");
+  let n=sig[i++];if(n<1||n>33||i+n>sig.length)throw Error("Chữ ký không hợp lệ");
+  let a=sig.slice(i,i+n);i+=n;if(a.length===33){if(a[0]!==0)throw Error("Chữ ký không hợp lệ");a=a.slice(1)}
+  result.set(a,part*32+32-a.length);
+ }
+ if(i!==sig.length)throw Error("Chữ ký không hợp lệ");return result;
+}
+async function validateSignedFirmware61(file){
+ if(!file||!/\.bin$/i.test(file.name)||/merged|bootloader|partitions/i.test(file.name)||file.size<=65536||file.size>1966080+120)throw Error("Chọn đúng file firmware ứng dụng .bin đã ký");
+ const bytes=new Uint8Array(await file.arrayBuffer()),tr=bytes.slice(-120);
+ const marker=String.fromCharCode(...tr.slice(0,4));
+ const size=new DataView(tr.buffer,tr.byteOffset,tr.byteLength).getUint32(4,true),signatureLength=tr[40];
+ if(marker!=="TH61"||size!==bytes.length-120||size>1966080||signatureLength<8||signatureLength>79||bytes[0]!==0xe9||bytes[12]!==5||bytes[13]!==0)throw Error("File chưa ký hoặc không phải ứng dụng ESP32-C3");
+ const image=bytes.slice(0,size),digest=new Uint8Array(await crypto.subtle.digest("SHA-256",image));
+ if(bytesHex(digest)!==bytesHex(tr.slice(8,40)))throw Error("SHA-256 không khớp");
+ const key=await crypto.subtle.importKey("spki",Uint8Array.from(atob(FIRMWARE_PUBLIC_SPKI),c=>c.charCodeAt(0)),{name:"ECDSA",namedCurve:"P-256"},false,["verify"]);
+ if(!await crypto.subtle.verify({name:"ECDSA",hash:"SHA-256"},key,derToRaw(tr.slice(41,41+signatureLength)),image))throw Error("Chữ ký firmware không hợp lệ");
+ return {image,manifest:bytesHex(tr)};
+}
+async function storage61(path,method,body,contentType){
+ const token=await getAccess();
+ const res=await fetch(SB_URL+"/storage/v1/"+path,{method,headers:{apikey:SB_KEY,Authorization:"Bearer "+token,"Content-Type":contentType,"x-upsert":"false"},body});
+ let data={};try{data=await res.json()}catch{}
+ if(!res.ok)throw Error(data.message||data.error||"Lỗi kho lưu trữ firmware");
+ return data;
+}
+async function uploadFirmware61(file,setStatus){
+ const report=await getReport61();
+ if(report.slot!==0)throw Error("Chỉ admin được nạp firmware");
+ if(!report.online)throw Error("ESP32 chưa kết nối");
+ if(!report.status?.cloudOta||!report.status?.healthy)throw Error("Hãy nạp V6.1 .bin qua web nội bộ lần đầu và chờ thiết bị tự kiểm tra");
+ const {image,manifest}=await validateSignedFirmware61(file);
+ setStatus("Đang tải firmware lên kho riêng tư…");
+ const path="alarm-firmware/fw/"+crypto.randomUUID()+".bin";
+ await storage61("object/"+path,"POST",image,"application/octet-stream");
+ const signed=await storage61("object/sign/"+path,"POST",JSON.stringify({expiresIn:300}),"application/json");
+ let url=signed.signedURL||signed.signedUrl;if(!url)throw Error("Không tạo được URL firmware tạm thời");
+ if(url.startsWith("/object/"))url=SB_URL+"/storage/v1"+url;else if(url.startsWith("/storage/v1/"))url=SB_URL+url;
+ if(!url.startsWith(SB_URL+"/storage/v1/object/sign/"+path+"?token="))throw Error("Địa chỉ firmware không hợp lệ");
+ setStatus("Đang gửi lệnh xác nhận tới ESP32…");
+ const r=await deviceRequest("/firmware/update","POST",{url,manifest});
+ if(r.status!==202)throw Error(r.body||"Thiết bị từ chối cập nhật");
+ reportCache=null;cache=null;
+ return r;
+}
