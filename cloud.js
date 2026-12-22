@@ -3,6 +3,7 @@ const SB_URL="https://skpneezlnoedvzvbipge.supabase.co";
 const SB_KEY="sb_publishable_PIyDoNHQTGuHwhmquDk0Zw_n-6d39Gq";
 const SESSION="thienAlarmCloudSession";
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+let identity64=null;
 let session=null,refreshing=null,cache=null,cacheAt=0,snapshotInFlight=null;
 let fastMode62=false,cacheGen62=0,viewAt62=0,viewKnown63={},viewParts63={},lastInput63=Date.now();
 function fastPollDelay63(){return Date.now()-lastInput63<20000?1250:2800;}
@@ -11,7 +12,7 @@ function saveSession(data){
  session={access_token:data.access_token,refresh_token:data.refresh_token,expires_at:Date.now()+(data.expires_in||3600)*1000,email:data.user?.email||session?.email};
  sessionStorage.setItem(SESSION,JSON.stringify(session));
 }
-function clearSession(){session=null;cache=null;cacheGen62++;snapshotInFlight=null;fastMode62=false;viewKnown63={};viewParts63={};viewAt62=0;sessionStorage.removeItem(SESSION)}
+function clearSession(){identity64=null;sessionStorage.removeItem("alarmLogSession64");session=null;cache=null;cacheGen62++;snapshotInFlight=null;fastMode62=false;viewKnown63={};viewParts63={};viewAt62=0;sessionStorage.removeItem(SESSION)}
 async function authCall(path,body,method="POST",access=null){
  const res=await fetch(SB_URL+"/auth/v1/"+path,{method,headers:{apikey:SB_KEY,"Content-Type":"application/json",...(access?{Authorization:"Bearer "+access}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})});
  let data={};try{data=await res.json()}catch{}
@@ -22,7 +23,23 @@ async function signIn(name,password){
  name=name.trim().toLowerCase();
  if(!["admin","member1","member2"].includes(name))throw new Error("Sai tài khoản hoặc mật khẩu.");
  const d=await authCall("token?grant_type=password",{email:name+"@alarm.example.com",password});
- saveSession(d);
+ saveSession(d);await recordAccess64().catch(()=>{});
+}
+async function identityFor64(force=false){
+ if(!identity64||force){const r=await rpc("alarm_report_get",{});if(!Number.isInteger(r.slot))throw Error("Tài khoản chưa được cấu hình.");identity64={id:r.slot,name:session.email.split("@")[0],users:["admin","member1","member2"]}}
+ return identity64;
+}
+async function recordAccess64(){
+ const token=await getAccess();let id;try{id=JSON.parse(atob(token.split(".")[1].replace(/-/g,"+").replace(/_/g,"/"))).session_id}catch{}
+ if(!id||sessionStorage.getItem("alarmLogSession64")===id)return;
+ await rpc("alarm_access64",{});sessionStorage.setItem("alarmLogSession64",id);
+}
+async function resetAccounts65(target,oldPassword,newPassword){
+ const token=await getAccess();
+ const res=await fetch(SB_URL+"/functions/v1/alarm-admin-password65",{method:"POST",headers:{apikey:SB_KEY,Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({target,oldPassword,newPassword})});
+ let data;try{data=await res.json()}catch{throw Error("Không kết nối được dịch vụ tài khoản")}
+ if(!res.ok||!data.ok)throw Error((data.error||"Đổi mật khẩu thất bại")+(data.updated?.length?" · Đã đổi: "+data.updated.join(", "):""));
+ return data;
 }
 async function getAccess(){
  if(!session?.refresh_token)throw new Error("Hết phiên đăng nhập");
@@ -35,12 +52,12 @@ async function rpc(name,body,signal){
  let token;try{token=await getAccess()}catch{goLogin();throw new Error("Hết phiên đăng nhập")}
  const res=await fetch(SB_URL+"/rest/v1/rpc/"+name,{method:"POST",headers:{apikey:SB_KEY,Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body),signal});
  let data;try{data=await res.json()}catch{throw new Error("Lỗi kết nối máy chủ")}
- if(res.status===401){goLogin();throw new Error("Hết phiên đăng nhập")}
+ if(res.status===401||["Account unavailable","Account not configured"].includes(data?.message)){goLogin();throw new Error("Hết phiên đăng nhập")}
  if(!res.ok)throw new Error(data.message==="ESP32 offline"?"ESP32 chưa kết nối Internet hoặc chưa ghép mã Cloud.":data.message||"Không thực hiện được yêu cầu");
  return data;
 }
 async function deviceRequest(path,method,args={},signal){
- const id=await rpc("alarm_submit",{p_path:path,p_method:method,p_args:args},signal);
+ const id=await rpc(["/log/settings","/log/clear"].includes(path)?"alarm_admin_command64":"alarm_submit",{p_path:path,p_method:method,p_args:args},signal);
  const started=Date.now(),deadline=started+27000;
  while(Date.now()<deadline){
   if(signal?.aborted)throw new Error("Hết thời gian chờ");
@@ -105,17 +122,17 @@ async function remoteFetch(path,opts={}){
   return new Response('{"ok":true}',{status:200});
  }
  if(path==="/password"){
-  const username=session?.email?.split("@")[0];
-  await signIn(username,args.old);
+  const d=await authCall("token?grant_type=password",{email:session.email,password:args.old});saveSession(d);
   await authCall("user",{password:args.password},"PUT",await getAccess());
   clearSession();return new Response('{"ok":true}',{status:200});
  }
+ if(method==="GET"&&path==="/me")return new Response(JSON.stringify(await identityFor64()),{status:200,headers:{"Content-Type":"application/json"}});
  if(method==="GET"&&grouped.has(path)){
   const data=await getSnapshot(opts.signal);
   return new Response(JSON.stringify(data[path]),{status:200,headers:{"Content-Type":"application/json"}});
  }
  const r=await deviceRequest(path,method,args,opts.signal);
- if(method==="POST"){cache=null;cacheAt=0;cacheGen62++;snapshotInFlight=null;}
+ if(method==="POST"){reportCache=null;cache=null;cacheAt=0;cacheGen62++;snapshotInFlight=null;}
  return new Response(r.body,{status:r.status,headers:{"Content-Type":path==="/backup"||r.status>=400?"text/plain":"application/json"}});
 }
 
